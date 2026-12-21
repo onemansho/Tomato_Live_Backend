@@ -3,7 +3,7 @@ from fastapi import FastAPI, Depends
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.database import engine, redis_client, get_db
-
+from app.api.auth import router as auth_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -13,6 +13,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Tomato Live API", lifespan=lifespan)
+app.include_router(auth_router)
 
 
 @app.get("/health")
