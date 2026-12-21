@@ -1,0 +1,26 @@
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Depends
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.db.database import engine, redis_client, get_db
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await engine.dispose()
+    await redis_client.aclose()
+
+
+app = FastAPI(title="Tomato Live API", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health_check(db: AsyncSession = Depends(get_db)):
+    await db.execute(text("SELECT 1"))
+    redis_ok = await redis_client.ping()
+    return {
+        "status": "ok",
+        "database": "connected",
+        "redis": "connected" if redis_ok else "error",
+    }
