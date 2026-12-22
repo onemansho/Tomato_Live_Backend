@@ -12,11 +12,23 @@ router = APIRouter(prefix="/orders", tags=["orders"])
 
 CACHE_TTL_SECONDS = 30
 
+ALLOWED_TRANSITIONS = {
+    "PLACED": {"ASSIGNED", "CANCELLED"},
+    "ASSIGNED": {"PICKED_UP", "CANCELLED"},
+    "PICKED_UP": {"DELIVERED"},
+    "DELIVERED": set(),
+    "CANCELLED": set(),
+}
+
 
 class OrderCreate(BaseModel):
     restaurant_id: str
     total_amount: Decimal = Field(..., gt=0)
     idempotency_key: Optional[str] = None
+
+
+class OrderStatusUpdate(BaseModel):
+    status: str
 
 
 def _serialize_order(row) -> dict:
@@ -151,3 +163,97 @@ async def get_order(
             detail="Order not found",
         )
     return _serialize_order(row)
+
+
+@router.patch("/{order_id}/status")
+async def update_order_status(
+    order_id: str,
+    payload: OrderStatusUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    new_status = payload.status.upper()
+
+    result = await db.execute(
+        text("""
+            SELECT id, customer_id, rider_id, status
+            FROM orders
+            WHERE id = :id
+            FOR UPDATE
+        """),
+        {"id": order_id},
+    )
+    row = result.mappings().one_or_none()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    current_status = row["status"]
+    if new_status not in ALLOWED_TRANSITIONS.get(current_status, set()):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Invalid transition from {current_status} to {new_status}",
+        )
+
+    updated = await db.execute(
+        text("""
+            UPDATE orders
+            SET status = :new_status,
+                updated_at = NOW()
+            WHERE id = :id
+            RETURNING id, customer_id, restaurant_id, rider_id, status,
+                      total_amount, idempotency_key, created_at, updated_at
+        """),
+        {"new_status": new_status, "id": order_id},
+    )
+    updated_row = updated.mappings().one()
+    await db.commit()
+
+    # Invalidate customer's cached order list
+    await redis_client.delete(f"orders:user:{row['customer_id']}")
+
+    return {
+        "message": f"Order status updated to {new_status}",
+        "order": _serialize_order(updated_row),
+    }
+
+
+@router.get("/{order_id}/track")
+async def track_order(
+    order_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        text("""
+            SELECT id, customer_id, restaurant_id, rider_id, status,
+                   total_amount, updated_at
+            FROM orders
+            WHERE id = :id
+        """),
+        {"id": order_id},
+    )
+    order_row = result.mappings().one_or_none()
+    if not order_row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    rider_id = str(order_row["rider_id"]) if order_row["rider_id"] else None
+    live_loc = None
+    if rider_id:
+        raw_loc = await redis_client.get(f"rider:loc:{rider_id}")
+        if raw_loc:
+            live_loc = json.loads(raw_loc)
+
+    return {
+        "order_id": str(order_row["id"]),
+        "status": order_row["status"],
+        "rider_id": rider_id,
+        "rider_online": bool(live_loc),
+        "live_location": live_loc,
+        "updated_at": order_row["updated_at"].isoformat(),
+    }
