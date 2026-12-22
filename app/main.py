@@ -15,10 +15,10 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Tomato Live API", lifespan=lifespan)
-app.include_router(auth_router)
-app.include_router(restaurants_router)
-app.include_router(orders_router)
-app.include_router(riders_router)
+app.include_router(auth_router, prefix="/api")
+app.include_router(restaurants_router, prefix="/api")
+app.include_router(orders_router, prefix="/api")
+app.include_router(riders_router, prefix="/api")
 
 @app.get("/health")
 async def health_check(db: AsyncSession = Depends(get_db)):

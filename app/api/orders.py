@@ -1,7 +1,7 @@
 import json
 from decimal import Decimal
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,8 +13,9 @@ router = APIRouter(prefix="/orders", tags=["orders"])
 CACHE_TTL_SECONDS = 30
 
 ALLOWED_TRANSITIONS = {
-    "PLACED": {"ASSIGNED", "CANCELLED"},
-    "ASSIGNED": {"PICKED_UP", "CANCELLED"},
+    "PLACED": {"ACCEPTED", "CANCELLED"},
+    "ACCEPTED": {"READY", "CANCELLED"},
+    "READY": {"PICKED_UP", "CANCELLED"},
     "PICKED_UP": {"DELIVERED"},
     "DELIVERED": set(),
     "CANCELLED": set(),
@@ -32,13 +33,15 @@ class OrderStatusUpdate(BaseModel):
 
 
 def _serialize_order(row) -> dict:
+    total = float(row["total_amount"])
     return {
         "id": str(row["id"]),
         "customer_id": str(row["customer_id"]),
         "restaurant_id": str(row["restaurant_id"]),
         "rider_id": str(row["rider_id"]) if row["rider_id"] else None,
         "status": row["status"],
-        "total_amount": float(row["total_amount"]),
+        "total": total,
+        "total_amount": total,
         "idempotency_key": row["idempotency_key"],
         "created_at": row["created_at"].isoformat(),
         "updated_at": row["updated_at"].isoformat(),
@@ -48,13 +51,14 @@ def _serialize_order(row) -> dict:
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_order(
     payload: OrderCreate,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     customer_id = current_user["id"]
+    idem_key = idempotency_key_header or payload.idempotency_key
 
-    # 1. Check idempotency key to prevent duplicate orders
-    if payload.idempotency_key:
+    if idem_key:
         existing = await db.execute(
             text("""
                 SELECT id, customer_id, restaurant_id, rider_id, status,
@@ -62,16 +66,12 @@ async def create_order(
                 FROM orders
                 WHERE idempotency_key = :key
             """),
-            {"key": payload.idempotency_key},
+            {"key": idem_key},
         )
         existing_row = existing.mappings().one_or_none()
         if existing_row:
-            return {
-                "message": "Order already exists (idempotent replay)",
-                "order": _serialize_order(existing_row),
-            }
+            return _serialize_order(existing_row)
 
-    # 2. Verify restaurant exists
     rest = await db.execute(
         text("SELECT id, is_open FROM restaurants WHERE id = :id"),
         {"id": payload.restaurant_id},
@@ -88,7 +88,6 @@ async def create_order(
             detail="Restaurant is currently closed",
         )
 
-    # 3. Create the order
     result = await db.execute(
         text("""
             INSERT INTO orders (customer_id, restaurant_id, total_amount, idempotency_key)
@@ -100,16 +99,14 @@ async def create_order(
             "customer_id": customer_id,
             "restaurant_id": payload.restaurant_id,
             "total_amount": payload.total_amount,
-            "idempotency_key": payload.idempotency_key,
+            "idempotency_key": idem_key,
         },
     )
     row = result.mappings().one()
     await db.commit()
 
-    # Invalidate this user's cached order list
     await redis_client.delete(f"orders:user:{customer_id}")
-
-    return {"order": _serialize_order(row)}
+    return _serialize_order(row)
 
 
 @router.get("")
@@ -152,9 +149,9 @@ async def get_order(
             SELECT id, customer_id, restaurant_id, rider_id, status,
                    total_amount, idempotency_key, created_at, updated_at
             FROM orders
-            WHERE id = :id AND customer_id = :customer_id
+            WHERE id = :id
         """),
-        {"id": order_id, "customer_id": current_user["id"]},
+        {"id": order_id},
     )
     row = result.mappings().one_or_none()
     if not row:
@@ -165,6 +162,7 @@ async def get_order(
     return _serialize_order(row)
 
 
+@router.post("/{order_id}/status")
 @router.patch("/{order_id}/status")
 async def update_order_status(
     order_id: str,
@@ -211,13 +209,8 @@ async def update_order_status(
     updated_row = updated.mappings().one()
     await db.commit()
 
-    # Invalidate customer's cached order list
     await redis_client.delete(f"orders:user:{row['customer_id']}")
-
-    return {
-        "message": f"Order status updated to {new_status}",
-        "order": _serialize_order(updated_row),
-    }
+    return _serialize_order(updated_row)
 
 
 @router.get("/{order_id}/track")
