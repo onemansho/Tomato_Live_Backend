@@ -9,9 +9,13 @@ from app.api.orders import router as orders_router
 from app.api.riders import router as riders_router
 from app.api.payments import router as payments_router
 from app.api.eval import router as eval_router
+import asyncio
+from app.services.dispatch import dispatch_worker_loop
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    worker_task = asyncio.create_task(dispatch_worker_loop())
     yield
+    worker_task.cancel()
     await engine.dispose()
     await redis_client.aclose()
 

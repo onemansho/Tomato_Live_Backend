@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import get_current_user
 from app.db.database import get_db, redis_client
+from app.services.dispatch import enqueue_order_for_dispatch
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
@@ -210,6 +211,10 @@ async def update_order_status(
     await db.commit()
 
     await redis_client.delete(f"orders:user:{row['customer_id']}")
+
+    if new_status == "READY":
+        await enqueue_order_for_dispatch(order_id)
+
     return _serialize_order(updated_row)
 
 
