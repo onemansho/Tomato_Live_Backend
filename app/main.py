@@ -7,6 +7,8 @@ from app.api.auth import router as auth_router
 from app.api.restaurants import router as restaurants_router
 from app.api.orders import router as orders_router
 from app.api.riders import router as riders_router
+from app.api.payments import router as payments_router
+from app.api.eval import router as eval_router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     yield
@@ -19,6 +21,8 @@ app.include_router(auth_router, prefix="/api")
 app.include_router(restaurants_router, prefix="/api")
 app.include_router(orders_router, prefix="/api")
 app.include_router(riders_router, prefix="/api")
+app.include_router(payments_router, prefix="/api")
+app.include_router(eval_router, prefix="/api")
 
 @app.get("/health")
 async def health_check(db: AsyncSession = Depends(get_db)):
