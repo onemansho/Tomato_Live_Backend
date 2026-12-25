@@ -11,6 +11,7 @@ from app.api.payments import router as payments_router
 from app.api.eval import router as eval_router
 import asyncio
 from app.services.dispatch import dispatch_worker_loop
+from app.core.rate_limit import rate_limit_middleware
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     worker_task = asyncio.create_task(dispatch_worker_loop())
@@ -21,6 +22,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Tomato Live API", lifespan=lifespan)
+app.middleware("http")(rate_limit_middleware)
 app.include_router(auth_router, prefix="/api")
 app.include_router(restaurants_router, prefix="/api")
 app.include_router(orders_router, prefix="/api")
