@@ -49,11 +49,11 @@ async def seed_eval_actors(
         email = f"rider_{tag}_{i}@eval.local"
         u_res = await db.execute(
             text("""
-                INSERT INTO users (email, password_hash, role)
-                VALUES (:email, :pw, 'rider')
+                INSERT INTO users (name, email, password_hash, role)
+                VALUES (:name, :email, :pw, 'rider')
                 RETURNING id
             """),
-            {"email": email, "pw": pw_hash},
+            {"name": f"Eval Rider {i}", "email": email, "pw": pw_hash},
         )
         user_id = str(u_res.scalar_one())
 
@@ -71,7 +71,7 @@ async def seed_eval_actors(
         )
         rider_id = str(r_res.scalar_one())
 
-        token = create_access_token({"sub": user_id, "role": "rider"})
+        token = create_access_token(user_id, "rider")
         riders_out.append({
             "id": rider_id,
             "token": token,
@@ -96,25 +96,29 @@ async def seed_eval_actors(
         email = f"rest_{tag}_{i}@eval.local"
         u_res = await db.execute(
             text("""
-                INSERT INTO users (email, password_hash, role)
-                VALUES (:email, :pw, 'restaurant')
+                INSERT INTO users (name, email, password_hash, role)
+                VALUES (:name, :email, :pw, 'restaurant')
                 RETURNING id
             """),
-            {"email": email, "pw": pw_hash},
+            {"name": f"Eval Rest Owner {i}", "email": email, "pw": pw_hash},
         )
         user_id = str(u_res.scalar_one())
 
         rest_res = await db.execute(
             text("""
-                INSERT INTO restaurants (name, is_open)
-                VALUES (:name, true)
+                INSERT INTO restaurants (name, lat, lng, is_open)
+                VALUES (:name, :lat, :lng, true)
                 RETURNING id
             """),
-            {"name": f"Eval Kitchen {tag}-{i}"},
+            {
+                "name": f"Eval Kitchen {tag}-{i}",
+                "lat": payload.near.lat,
+                "lng": payload.near.lng,
+            },
         )
         rest_id = str(rest_res.scalar_one())
 
-        token = create_access_token({"sub": user_id, "role": "restaurant"})
+        token = create_access_token(user_id, "restaurant")
         restaurants_out.append({"id": rest_id, "token": token})
 
     # Create customers
@@ -122,14 +126,14 @@ async def seed_eval_actors(
         email = f"cust_{tag}_{i}@eval.local"
         u_res = await db.execute(
             text("""
-                INSERT INTO users (email, password_hash, role)
-                VALUES (:email, :pw, 'customer')
+                INSERT INTO users (name, email, password_hash, role)
+                VALUES (:name, :email, :pw, 'customer')
                 RETURNING id
             """),
-            {"email": email, "pw": pw_hash},
+            {"name": f"Eval Customer {i}", "email": email, "pw": pw_hash},
         )
         user_id = str(u_res.scalar_one())
-        token = create_access_token({"sub": user_id, "role": "customer"})
+        token = create_access_token(user_id, "customer")
         customers_out.append({"id": user_id, "token": token})
 
     await db.commit()

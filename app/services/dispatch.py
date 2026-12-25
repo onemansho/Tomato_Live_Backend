@@ -1,6 +1,5 @@
 from typing import Set
 import asyncio
-import json
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
 from app.db.database import AsyncSessionLocal, redis_client
@@ -25,18 +24,21 @@ async def _find_nearest_available_rider(db, lat: float, lng: float, excluded_rid
             radius=SEARCH_RADIUS_KM,
             unit="km",
             sort="ASC",
-            count=25,
+            count=500,
         )
-    except Exception:
+    except Exception as e:
+        print(f"[DISPATCH] geosearch error: {type(e).__name__}: {e}")
         return None
 
-    for rider_id in candidates:
+    for raw_rid in candidates:
+        rider_id = raw_rid.decode() if isinstance(raw_rid, bytes) else str(raw_rid)
         if rider_id in excluded_rider_ids:
             continue
 
-        # Must still be online (60s TTL key exists)
+        # Must still be online (60s TTL key exists); prune stale GEO entry if expired
         loc_raw = await redis_client.get(f"rider:loc:{rider_id}")
         if not loc_raw:
+            await redis_client.zrem("riders:geo", rider_id)
             continue
 
         # Check capacity against currently active assigned orders
@@ -60,7 +62,8 @@ async def _find_nearest_available_rider(db, lat: float, lng: float, excluded_rid
     return None
 
 
-async def dispatch_single_order(order_id: str) -> None:
+async def dispatch_single_order(order_id: str) -> bool:
+    """Try to create a dispatch offer for one order. Returns True if an offer was created."""
     async with AsyncSessionLocal() as db:
         # Expire any stale pending offers for this order
         await db.execute(
@@ -86,7 +89,7 @@ async def dispatch_single_order(order_id: str) -> None:
         )
         order = ord_res.mappings().one_or_none()
         if not order or order["rider_id"] is not None or order["status"] != "READY":
-            return
+            return False
 
         # Skip if there is already a live PENDING offer
         pending_res = await db.execute(
@@ -100,7 +103,7 @@ async def dispatch_single_order(order_id: str) -> None:
             {"oid": order_id},
         )
         if pending_res.first():
-            return
+            return False
 
         # Exclude riders who already got an offer for this order
         prev_res = await db.execute(
@@ -109,11 +112,11 @@ async def dispatch_single_order(order_id: str) -> None:
         )
         excluded = {str(r[0]) for r in prev_res.all()}
 
-        # Use Prayagraj/default coordinates if restaurant has no lat/lng column yet
+        # Use Prayagraj/default coordinates
         rest_lat, rest_lng = 25.4358, 81.8463
         rider_id = await _find_nearest_available_rider(db, rest_lat, rest_lng, excluded)
         if not rider_id:
-            return
+            return False
 
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=OFFER_TTL_SECONDS)
         await db.execute(
@@ -124,32 +127,58 @@ async def dispatch_single_order(order_id: str) -> None:
             {"oid": order_id, "rid": rider_id, "expires_at": expires_at},
         )
         await db.commit()
+        print(f"[DISPATCH] Created offer for order {order_id} -> rider {rider_id}")
+        return True
+
+
+async def sweep_unassigned_ready_orders() -> None:
+    """Expire stale offers and dispatch any READY orders without a live offer."""
+    async with AsyncSessionLocal() as db:
+        await db.execute(
+            text("""
+                UPDATE offers
+                SET status = 'EXPIRED'
+                WHERE status = 'PENDING' AND expires_at <= NOW()
+            """)
+        )
+        res = await db.execute(
+            text("""
+                SELECT o.id
+                FROM orders o
+                WHERE o.status = 'READY'
+                  AND o.rider_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM offers f
+                      WHERE f.order_id = o.id
+                        AND f.status = 'PENDING'
+                        AND f.expires_at > NOW()
+                  )
+                ORDER BY o.id ASC
+                LIMIT 20
+            """)
+        )
+        ready_order_ids = [str(r[0]) for r in res.all()]
+        await db.commit()
+
+    for oid in ready_order_ids:
+        await dispatch_single_order(oid)
 
 
 async def dispatch_worker_loop() -> None:
-    """Background worker consuming dispatch:queue and expiring stale offers."""
+    """Background worker consuming dispatch:queue and sweeping unassigned READY orders."""
+    print("[DISPATCH] Worker loop started.")
     while True:
         try:
             order_id = await redis_client.lpop(DISPATCH_QUEUE_KEY)
             if order_id:
-                await dispatch_single_order(order_id)
+                oid_str = order_id.decode() if isinstance(order_id, bytes) else str(order_id)
+                await dispatch_single_order(oid_str)
             else:
-                # Periodically sweep expired offers and re-enqueue unassigned READY orders
-                async with AsyncSessionLocal() as db:
-                    expired = await db.execute(
-                        text("""
-                            UPDATE offers
-                            SET status = 'EXPIRED'
-                            WHERE status = 'PENDING' AND expires_at <= NOW()
-                            RETURNING order_id
-                        """)
-                    )
-                    requeue_ids = {str(r[0]) for r in expired.all()}
-                    await db.commit()
-                    for oid in requeue_ids:
-                        await enqueue_order_for_dispatch(oid)
+                await sweep_unassigned_ready_orders()
                 await asyncio.sleep(1.0)
         except asyncio.CancelledError:
+            print("[DISPATCH] Worker loop stopped.")
             break
-        except Exception:
+        except Exception as e:
+            print(f"[DISPATCH WORKER ERROR]: {type(e).__name__}: {e}")
             await asyncio.sleep(1.0)
