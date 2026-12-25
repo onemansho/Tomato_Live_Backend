@@ -1,4 +1,7 @@
 import json
+import asyncio
+import math
+from fastapi.responses import StreamingResponse
 from decimal import Decimal
 from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, status
@@ -255,3 +258,82 @@ async def track_order(
         "live_location": live_loc,
         "updated_at": order_row["updated_at"].isoformat(),
     }
+
+
+def _haversine_eta_minutes(
+    lat1: float,
+    lng1: float,
+    lat2: float,
+    lng2: float,
+    speed_kmh: float = 25.0,
+) -> Optional[float]:
+    r = 6371.0  # Earth radius in km
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lng2 - lng1)
+    a = math.sin(d_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2) ** 2
+    distance_km = 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return round((distance_km / speed_kmh) * 60, 1)
+
+
+@router.get("/{order_id}/stream")
+async def stream_order_tracking(
+    order_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    async def event_generator():
+        while True:
+            result = await db.execute(
+                text("""
+                    SELECT o.id, o.rider_id, o.status, o.updated_at,
+                           r.lat AS rest_lat, r.lng AS rest_lng
+                    FROM orders o
+                    JOIN restaurants r ON r.id = o.restaurant_id
+                    WHERE o.id = :id
+                """),
+                {"id": order_id},
+            )
+            order_row = result.mappings().one_or_none()
+            if not order_row:
+                yield f"data: {json.dumps({'error': 'Order not found'})}\n\n"
+                break
+
+            rider_id = str(order_row["rider_id"]) if order_row["rider_id"] else None
+            live_loc = None
+            eta_minutes = None
+
+            if rider_id:
+                raw_loc = await redis_client.get(f"rider:loc:{rider_id}")
+                if raw_loc:
+                    live_loc = json.loads(raw_loc)
+                    eta_minutes = _haversine_eta_minutes(
+                        live_loc["lat"],
+                        live_loc["lng"],
+                        order_row["rest_lat"],
+                        order_row["rest_lng"],
+                    )
+
+            payload = {
+                "order_id": str(order_row["id"]),
+                "status": order_row["status"],
+                "rider_id": rider_id,
+                "rider_online": bool(live_loc),
+                "live_location": live_loc,
+                "eta_minutes": eta_minutes,
+                "updated_at": order_row["updated_at"].isoformat(),
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+
+            if order_row["status"] in ("DELIVERED", "CANCELLED"):
+                break
+
+            await asyncio.sleep(2.0)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
