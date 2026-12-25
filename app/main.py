@@ -12,6 +12,7 @@ from app.api.eval import router as eval_router
 import asyncio
 from app.services.dispatch import dispatch_worker_loop
 from app.core.rate_limit import rate_limit_middleware
+from app.api import support
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     worker_task = asyncio.create_task(dispatch_worker_loop())
@@ -29,6 +30,7 @@ app.include_router(orders_router, prefix="/api")
 app.include_router(riders_router, prefix="/api")
 app.include_router(payments_router, prefix="/api")
 app.include_router(eval_router, prefix="/api")
+app.include_router(support.router, prefix="/api")
 
 @app.get("/health")
 async def health_check(db: AsyncSession = Depends(get_db)):
