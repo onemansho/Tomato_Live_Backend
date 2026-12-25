@@ -1,4 +1,4 @@
-from typing import Set
+from typing import Set, Tuple
 import asyncio
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
@@ -14,14 +14,36 @@ async def enqueue_order_for_dispatch(order_id: str) -> None:
     await redis_client.rpush(DISPATCH_QUEUE_KEY, order_id)
 
 
-async def _find_nearest_available_rider(db, lat: float, lng: float, excluded_rider_ids: Set[str]):
+async def _get_surge_context(db) -> Tuple[float, float]:
+    """Return (search_radius_km, surge_multiplier) based on live demand vs online riders."""
+    ready_res = await db.execute(
+        text("SELECT COUNT(*) FROM orders WHERE status = 'READY' AND rider_id IS NULL")
+    )
+    pending_orders = ready_res.scalar() or 0
+    online_riders = await redis_client.zcard("riders:geo") or 1
+
+    surge_ratio = pending_orders / online_riders
+    if surge_ratio >= 2.0:
+        return 20.0, 1.5    # high surge: widen radius + 1.5x multiplier
+    if surge_ratio >= 1.2:
+        return 15.0, 1.25   # moderate surge: widen radius + 1.25x multiplier
+    return SEARCH_RADIUS_KM, 1.0  # normal
+
+
+async def _find_nearest_available_rider(
+    db,
+    lat: float,
+    lng: float,
+    excluded_rider_ids: Set[str],
+    radius_km: float = SEARCH_RADIUS_KM,
+):
     """Query Redis GEO for nearest online riders who still have free capacity."""
     try:
         candidates = await redis_client.geosearch(
             "riders:geo",
             longitude=lng,
             latitude=lat,
-            radius=SEARCH_RADIUS_KM,
+            radius=radius_km,
             unit="km",
             sort="ASC",
             count=500,
@@ -112,9 +134,14 @@ async def dispatch_single_order(order_id: str) -> bool:
         )
         excluded = {str(r[0]) for r in prev_res.all()}
 
+        # Compute dynamic surge radius & multiplier
+        radius_km, surge_multiplier = await _get_surge_context(db)
+
         # Use Prayagraj/default coordinates
         rest_lat, rest_lng = 25.4358, 81.8463
-        rider_id = await _find_nearest_available_rider(db, rest_lat, rest_lng, excluded)
+        rider_id = await _find_nearest_available_rider(
+            db, rest_lat, rest_lng, excluded, radius_km=radius_km
+        )
         if not rider_id:
             return False
 
@@ -127,7 +154,17 @@ async def dispatch_single_order(order_id: str) -> bool:
             {"oid": order_id, "rid": rider_id, "expires_at": expires_at},
         )
         await db.commit()
-        print(f"[DISPATCH] Created offer for order {order_id} -> rider {rider_id}")
+
+        # Cache surge metadata for this offer (matches offer TTL)
+        await redis_client.setex(
+            f"offer:surge:{order_id}:{rider_id}",
+            OFFER_TTL_SECONDS,
+            str(surge_multiplier),
+        )
+        print(
+            f"[DISPATCH] Created offer for order {order_id} -> rider {rider_id} "
+            f"(surge={surge_multiplier}x, radius={radius_km}km)"
+        )
         return True
 
 
