@@ -1,4 +1,4 @@
-from typing import Set, Tuple
+from typing import Optional, Set, Tuple
 import asyncio
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
@@ -28,6 +28,48 @@ async def _get_surge_context(db) -> Tuple[float, float]:
     if surge_ratio >= 1.2:
         return 15.0, 1.25   # moderate surge: widen radius + 1.25x multiplier
     return SEARCH_RADIUS_KM, 1.0  # normal
+
+
+async def _find_batchable_rider(
+    db,
+    restaurant_id: str,
+    excluded_rider_ids: Set[str],
+) -> Optional[Tuple[str, str]]:
+    """Find an online rider with 1 active order from the same restaurant and free capacity.
+
+    Returns (rider_id, batched_with_order_id) or None.
+    """
+    res = await db.execute(
+        text("""
+            SELECT r.id AS rider_id,
+                   MIN(o.id::text) AS existing_order_id,
+                   COUNT(o.id) AS active_orders,
+                   r.capacity
+            FROM riders r
+            JOIN orders o
+                ON o.rider_id = r.id
+               AND o.status IN ('READY', 'PICKED_UP')
+            GROUP BY r.id, r.capacity
+            HAVING COUNT(o.id) = 1
+               AND r.capacity >= 2
+               AND BOOL_OR(o.restaurant_id = :rest_id)
+        """),
+        {"rest_id": restaurant_id},
+    )
+    for row in res.mappings().all():
+        rider_id = str(row["rider_id"])
+        if rider_id in excluded_rider_ids:
+            continue
+
+        # Must still be online (60s TTL key exists)
+        loc_raw = await redis_client.get(f"rider:loc:{rider_id}")
+        if not loc_raw:
+            await redis_client.zrem("riders:geo", rider_id)
+            continue
+
+        return rider_id, str(row["existing_order_id"])
+
+    return None
 
 
 async def _find_nearest_available_rider(
@@ -137,13 +179,19 @@ async def dispatch_single_order(order_id: str) -> bool:
         # Compute dynamic surge radius & multiplier
         radius_km, surge_multiplier = await _get_surge_context(db)
 
-        # Use Prayagraj/default coordinates
-        rest_lat, rest_lng = 25.4358, 81.8463
-        rider_id = await _find_nearest_available_rider(
-            db, rest_lat, rest_lng, excluded, radius_km=radius_km
-        )
-        if not rider_id:
-            return False
+        # 1. Try 2-order route batching first (same restaurant, online rider with capacity >= 2)
+        batched_with = None
+        batch_match = await _find_batchable_rider(db, str(order["restaurant_id"]), excluded)
+        if batch_match:
+            rider_id, batched_with = batch_match
+        else:
+            # 2. Fall back to nearest available online rider within surge-adjusted radius
+            rest_lat, rest_lng = 25.4358, 81.8463
+            rider_id = await _find_nearest_available_rider(
+                db, rest_lat, rest_lng, excluded, radius_km=radius_km
+            )
+            if not rider_id:
+                return False
 
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=OFFER_TTL_SECONDS)
         await db.execute(
@@ -155,16 +203,27 @@ async def dispatch_single_order(order_id: str) -> bool:
         )
         await db.commit()
 
-        # Cache surge metadata for this offer (matches offer TTL)
+        # Cache surge & batch metadata for this offer (matches offer TTL)
         await redis_client.setex(
             f"offer:surge:{order_id}:{rider_id}",
             OFFER_TTL_SECONDS,
             str(surge_multiplier),
         )
-        print(
-            f"[DISPATCH] Created offer for order {order_id} -> rider {rider_id} "
-            f"(surge={surge_multiplier}x, radius={radius_km}km)"
-        )
+        if batched_with:
+            await redis_client.setex(
+                f"offer:batch:{order_id}:{rider_id}",
+                OFFER_TTL_SECONDS,
+                batched_with,
+            )
+            print(
+                f"[DISPATCH] BATCHED order {order_id} with {batched_with} -> "
+                f"rider {rider_id} (surge={surge_multiplier}x)"
+            )
+        else:
+            print(
+                f"[DISPATCH] Created offer for order {order_id} -> rider {rider_id} "
+                f"(surge={surge_multiplier}x, radius={radius_km}km)"
+            )
         return True
 
 
