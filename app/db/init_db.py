@@ -11,6 +11,8 @@ load_dotenv()
 async def init_db():
     db_url = os.getenv("DATABASE_URL")
     ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
     engine = create_async_engine(db_url, connect_args={"ssl": ssl_ctx})
 
     schema_sql = Path("app/db/schema.sql").read_text(encoding="utf-8")
