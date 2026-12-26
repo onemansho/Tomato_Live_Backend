@@ -5,6 +5,8 @@ import redis.asyncio as redis
 from app.core.config import settings
 
 ssl_ctx = ssl.create_default_context()
+ssl_ctx.check_hostname = False
+ssl_ctx.verify_mode = ssl.CERT_NONE
 
 engine = create_async_engine(
     settings.DATABASE_URL,
